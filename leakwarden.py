@@ -31,7 +31,7 @@ import sys
 import time
 from dataclasses import dataclass, asdict, field
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 EDITION = "free"
 
 SEVERITIES = ["info", "low", "medium", "high"]
@@ -93,7 +93,7 @@ def entropy(s: str) -> float:
 
 
 PLACEHOLDER_WORDS = (
-    "example", "your", "xxxx", "changeme", "placeholder", "dummy", "sample", "redacted",
+    "example", "your", "xxx", "changeme", "placeholder", "dummy", "sample", "redacted",
     "<", ">", "${", "{{", "%s", "todo", "insert", "replace", "fake",
 )
 
@@ -233,9 +233,9 @@ def read_text(path: str):
 # (rule id, title, regex, severity)
 KNOWN_SECRETS = [
     ("secret.aws_access_key", "AWS access key id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "high"),
-    ("secret.stripe_live", "Stripe live secret key", r"\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b", "high"),
+    ("secret.stripe_live", "Stripe live secret key", r"\b(?:sk|rk)_live_[0-9A-Za-z]{24,}\b", "high"),
     ("secret.stripe_test", "Stripe test secret key", r"\bsk_test_[0-9A-Za-z]{16,}\b", "low"),
-    ("secret.stripe_webhook", "Stripe webhook signing secret", r"\bwhsec_[0-9A-Za-z+/=]{16,}\b", "high"),
+    ("secret.stripe_webhook", "Stripe webhook signing secret", r"\bwhsec_[0-9A-Za-z+/=]{24,}\b", "high"),
     ("secret.anthropic", "Anthropic API key", r"\bsk-ant-[A-Za-z0-9_-]{32,}\b", "high"),
     ("secret.openrouter", "OpenRouter API key", r"\bsk-or-v1-[0-9a-f]{64}\b", "high"),
     ("secret.openai", "OpenAI API key", r"\bsk-(?!ant-|or-v1-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}\b", "high"),
@@ -244,6 +244,7 @@ KNOWN_SECRETS = [
     ("secret.sendgrid", "SendGrid API key", r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b", "high"),
     ("secret.private_key", "Private key block", r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----", "high"),
     ("secret.supabase_secret", "Supabase secret key (sb_secret_)", r"\bsb_secret_[A-Za-z0-9_-]{20,}\b", "high"),
+    ("secret.supabase_pat", "Supabase personal access token (sbp_)", r"\bsbp_[A-Za-z0-9]{40}\b", "high"),
     ("secret.polar", "Polar token or webhook secret", r"\bpolar_(?:oat|whs)_[A-Za-z0-9]{16,}\b", "high"),
     ("secret.google_api_key", "Google API key (may be public by design, check restrictions)",
      r"\bAIza[0-9A-Za-z_-]{35}\b", "low"),
@@ -263,6 +264,10 @@ ENVFILE_ASSIGN_RE = re.compile(
     r"""(?im)^\s*(?:export\s+)?([A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*)\s*=\s*([^\s#"']{16,})\s*$"""
 )
 SAFE_DB_HOSTS = {"localhost", "127.0.0.1", "db", "postgres", "mysql", "redis", "host.docker.internal"}
+SUPABASE_LOCAL_DEFAULTS = {"sb_secret_" + "N7UND0UgjKTVK-Uodkm0Hg_xSvEMPvz"}  # split so this file does not flag itself
+SEQUENCE_RE = re.compile(r"(?i)0123456|1234567|2345678|3456789|abcdefgh|bcdefghi|cdefghij")
+WEAK_DB_PW_RE = re.compile(r"(?i)^(?:pass(?:word)?|secret|test|admin|root|user|postgres|mysql|mongo|changeme|default)[0-9!@#._-]*$")
+FAKE_MARK_RE = re.compile(r"(?i)\b(?:fake|dummy|mock)\w*|FAKE_")
 
 
 def decode_jwt_role(token: str):
@@ -353,6 +358,13 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
             low = val.lower()
             if "example" in low or "xxxx" in low:
                 continue
+            if SEQUENCE_RE.search(val):
+                continue  # 12345678 or abcdefgh inside the value: mock data, not a key
+            if rule == "secret.supabase_secret" and val in SUPABASE_LOCAL_DEFAULTS:
+                yield rule, "low", title + " (Supabase CLI local development default)", m.span(), val
+                continue
+            if rule == "secret.aws_access_key" and re.search(r"(?i)(?:x-amz-credential=|awsaccesskeyid=)$", line[max(0, m.start() - 20):m.start()]):
+                continue  # the key id inside a presigned URL, without the secret
             span = m.span()
             if rule == "secret.private_key":
                 # a key on one line ("-----BEGIN ...-----\nMIIE...") carries its body after the header:
@@ -363,15 +375,21 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
             yield rule, sev, title, span, val
     for m in JWT_RE.finditer(line):
         role = decode_jwt_role(m.group(0))
-        if role == "service_role":
+        if role == "service_role":  # decode_jwt_role already skips the Supabase CLI local default (iss supabase-demo)
             yield ("secret.supabase_service_role", "high",
                    "Supabase service_role JWT (bypasses row level security)", m.span(), m.group(0))
     for m in DB_URL_RE.finditer(line):
         user, pw, host = m.group(1), m.group(2), m.group(3)
         if (looks_placeholder(pw) or re.search(r"xxx|your|[<{\[]", host.lower()) or pw.startswith(("$", "{", "%")) or re.search(r"[\[<]", user + pw)
-                or pw.lower() in {"password", "pass", "postgres", "root", "admin"}):
+                or pw.lower() in {"password", "pass", "postgres", "root", "admin"} or WEAK_DB_PW_RE.match(pw)):
             continue
-        sev = "low" if host.lower() in SAFE_DB_HOSTS else "high"
+        if re.match(r":[A-Za-z_<{\[]", line[m.end():m.end() + 2]):
+            continue  # host:port or host:PORT, a template
+        if re.match(r"\s*(?://|#|--|\*|/\*)", line) and re.search(r"(?i)\bexample\b|\be\.g\.", line):
+            continue  # an example in a comment
+        hl = host.lower()
+        # a host without a dot is a docker-compose service or a machine name, reachable only on that network
+        sev = "low" if (hl in SAFE_DB_HOSTS or "." not in hl or hl.endswith((".local", ".localhost"))) else "high"
         yield "secret.db_url", sev, "Database connection string with a password", m.span(), m.group(0)
     if known_only:
         return
@@ -395,7 +413,8 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
     if is_env_file:
         m = ENVFILE_ASSIGN_RE.match(line)
         if (m and generic_value_ok(m.group(2)) and not overlaps_known(m.span(2))
-                and not is_public_client_token(m.group(1), m.group(2))):
+                and not is_public_client_token(m.group(1), m.group(2))
+                and not (PUBLIC_SAFE_ENV_NAME_RE.search(m.group(1).upper()) or re.match(r"['\"]?pk\.eyJ", m.group(2)))):
             spans.add(m.span(2))
             yield ("secret.generic", "medium",
                    "Secret-looking value in env file ('%s')" % m.group(1), m.span(2), m.group(2))
@@ -421,6 +440,9 @@ class Project:
     client_only: bool = False  # vite, cra, expo, plain SPA frameworks
     has_sql: bool = False
     deps: set = field(default_factory=set)
+    vite_defined_env: set = field(default_factory=set)  # process.env.NAME values that vite.config injects into the bundle
+    vite_defines_all_env: bool = False
+    vite_custom_env_prefix: bool = False
 
 
 def detect_project(root: str, files) -> Project:
@@ -443,6 +465,12 @@ def detect_project(root: str, files) -> Project:
             p.has_sql = True
         if f.startswith("supabase/"):
             p.uses_supabase = True
+        if re.fullmatch(r"vite\.config\.(?:[cm]?[jt]s)", f):
+            vt = read_text(os.path.join(root, f)) or ""
+            p.vite_defined_env |= set(re.findall(r"""['"`]?process\.env\.([A-Za-z0-9_]+)['"`]?\s*:""", vt))
+            p.vite_defines_all_env = p.vite_defines_all_env or any(
+                v[0] != "{" or v.replace(" ", "") != "{}" for v in re.findall(r"""['"`]process\.env['"`]\s*:\s*(\{\s*\}|\S)""", vt))
+            p.vite_custom_env_prefix = p.vite_custom_env_prefix or "envPrefix" in vt
     return p
 
 
@@ -465,7 +493,7 @@ def is_env_template(rel: str) -> bool:
 
 PUBLIC_ENV_PREFIX_RE = re.compile(r"^(?:VITE|NEXT_PUBLIC|NUXT_PUBLIC|REACT_APP|EXPO_PUBLIC|GATSBY|PUBLIC)_")
 SENSITIVE_ENV_NAME_RE = re.compile(r"KEY|SECRET|TOKEN|PASS|PWD|PRIVATE|CREDENTIAL|DSN|AUTH")
-PUBLIC_SAFE_ENV_NAME_RE = re.compile(r"(?:ANON_KEY|PUBLISHABLE_KEY|PUBLIC_KEY)$")
+PUBLIC_SAFE_ENV_NAME_RE = re.compile(r"(?:ANON_KEY|PUBLISHABLE_KEY|PUBLIC_KEY|MAPS?_API_KEY|MAPS?_KEY|MAPBOX_(?:ACCESS_)?TOKEN)$")
 ENV_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
 
@@ -486,7 +514,7 @@ def env_value_is_public(name: str, value: str) -> bool:
     value = value.strip().strip("'\"")
     if not value or looks_placeholder(value):
         return True
-    if re.match(r"pk_(?:live|test)_", value) or decode_jwt_role(value) == "anon":
+    if re.match(r"pk_(?:live|test)_|pk\.eyJ", value) or decode_jwt_role(value) == "anon":
         return True
     if value.startswith(("sb_publishable_",)) or is_public_client_token(name, value):
         return True
@@ -593,6 +621,22 @@ class Scanner:
         is_code = low_rel.endswith(CODE_SUFFIXES)
         in_tests = bool(TEST_PATH_RE.search(rel)) or bool(re.search(r"\.env\.test$|\.test\.[a-z]+$", low_rel))
         pem_cache = []
+        svc_cache = []
+
+        def svc_reaches_browser():
+            # process.env.NAME without a public prefix is not bundled for the browser (Next.js leaves it
+            # undefined, Vite has no process.env) unless vite.config injects it with define
+            if not svc_cache:
+                proj = self.project
+                reads = re.findall(r"(import\.meta\.env|process\.env)\.([A-Za-z0-9_]*(?:SERVICE_ROLE|SECRET_KEY|SERVICE_KEY)[A-Za-z0-9_]*)", text)
+                literal = bool(re.search(r"['\"`]sb_secret_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{20,}\.eyJ", text))
+                exposed = literal or not reads or any(
+                    PUBLIC_ENV_PREFIX_RE.match(name)
+                    or (src == "import.meta.env" and proj.vite_custom_env_prefix)
+                    or (src == "process.env" and (name in proj.vite_defined_env or proj.vite_defines_all_env))
+                    for src, name in reads)
+                svc_cache.append(exposed)
+            return svc_cache[0]
 
         def pem_ok():
             if not pem_cache:
@@ -638,6 +682,10 @@ class Scanner:
                     sev, title = "low", title + " (looks like sample or demo credentials)"
                 if rule == "secret.private_key" and (in_tests or not pem_ok()):
                     continue
+                if rule.startswith("secret.") and sev == "high" and in_tests:
+                    sev, title = "medium", title + " (in a test file)"
+                elif rule.startswith("secret.") and sev == "high" and FAKE_MARK_RE.search(line):
+                    sev, title = "low", title + " (marked as fake or dummy)"
                 if (rule == "secret.hardcoded_password" and sev == "high" and not env_file
                         and not INFRA_PW_NAME_RE.search(title.split("'")[1] if "'" in title else "")):
                     # a plain "password: '...'" in code is often a demo login or a fixture; service
@@ -744,6 +792,10 @@ class Scanner:
                 if rule == "secret.private_key" and not (
                         PEM_BODY_RE.search(added) or cur_file.lower().endswith((".pem", ".key", ".p8"))):
                     continue  # a header in a placeholder, a .replace() call or docs, not a key
+                if sev == "high" and (TEST_PATH_RE.search(cur_file) or re.search(r"\.test\.[a-z]+$", cur_file.lower())):
+                    sev, title = "medium", title + " (in a test file)"
+                elif sev == "high" and FAKE_MARK_RE.search(added):
+                    sev, title = "low", title + " (marked as fake or dummy)"
                 vh = sha(val)
                 if vh in tree_hashes:
                     continue
