@@ -31,7 +31,7 @@ import sys
 import time
 from dataclasses import dataclass, asdict, field
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 EDITION = "free"
 
 SEVERITIES = ["info", "low", "medium", "high"]
@@ -361,6 +361,7 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
             if SEQUENCE_RE.search(val):
                 continue  # 12345678 or abcdefgh inside the value: mock data, not a key
             if rule == "secret.supabase_secret" and val in SUPABASE_LOCAL_DEFAULTS:
+                known.append(m.span())  # so the generic rule does not report the same value again
                 yield rule, "low", title + " (Supabase CLI local development default)", m.span(), val
                 continue
             if rule == "secret.aws_access_key" and re.search(r"(?i)(?:x-amz-credential=|awsaccesskeyid=)$", line[max(0, m.start() - 20):m.start()]):
@@ -380,8 +381,8 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
                    "Supabase service_role JWT (bypasses row level security)", m.span(), m.group(0))
     for m in DB_URL_RE.finditer(line):
         user, pw, host = m.group(1), m.group(2), m.group(3)
-        if (looks_placeholder(pw) or re.search(r"xxx|your|[<{\[]", host.lower()) or pw.startswith(("$", "{", "%")) or re.search(r"[\[<]", user + pw)
-                or pw.lower() in {"password", "pass", "postgres", "root", "admin"} or WEAK_DB_PW_RE.match(pw)):
+        if (looks_placeholder(pw) or re.search(r"xxx|your|[<{\[]", host.lower()) or pw.startswith(("$", "{", "%"))
+                or re.search(r"[\[<]", user + pw)):
             continue
         if re.match(r":[A-Za-z_<{\[]", line[m.end():m.end() + 2]):
             continue  # host:port or host:PORT, a template
@@ -389,7 +390,14 @@ def scan_line_for_secrets(line: str, is_env_file: bool, known_only: bool = False
             continue  # an example in a comment
         hl = host.lower()
         # a host without a dot is a docker-compose service or a machine name, reachable only on that network
-        sev = "low" if (hl in SAFE_DB_HOSTS or "." not in hl or hl.endswith((".local", ".localhost"))) else "high"
+        local = hl in SAFE_DB_HOSTS or "." not in hl or hl.endswith((".local", ".localhost"))
+        if WEAK_DB_PW_RE.match(pw):
+            if local:
+                continue  # a default like postgres:secret@localhost in setup docs
+            yield ("secret.db_url", "medium", "Database connection string with a weak password (an example, or a "
+                   "real database with a guessable password)", m.span(), m.group(0))
+            continue
+        sev = "low" if local else "high"
         yield "secret.db_url", sev, "Database connection string with a password", m.span(), m.group(0)
     if known_only:
         return
